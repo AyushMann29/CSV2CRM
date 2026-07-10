@@ -3,7 +3,8 @@ import { extractAllRows } from '../services/ai-extraction.js';
 
 const router = Router();
 
-router.post('/', async (req, res) => {
+router.post('', async (req, res) => {
+  console.log('[Extract] Request received, rows:', req.body.rows?.length ?? 0);
   const { rows, headers } = req.body;
 
   if (!rows) {

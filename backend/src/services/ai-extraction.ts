@@ -137,8 +137,12 @@ export async function extractAllRows(
   onProgress?: (processed: number, total: number) => void,
 ): Promise<ExtractionResult> {
   const apiKey = process.env.GEMINI_API_KEY || '';
+  console.log('[AI] Starting extraction, rows:', rows.length, 'apiKey present:', !!apiKey);
+  if (!apiKey) {
+    console.error('[AI] GEMINI_API_KEY is not set!');
+  }
   const genAI = new GoogleGenerativeAI(apiKey);
-  const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+  const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash-lite' });
 
   const allRecords: CRMRecord[] = [];
   const batches: Record<string, string>[][] = [];
@@ -155,7 +159,13 @@ export async function extractAllRows(
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
       try {
         const prompt = buildPrompt(headers, batch);
-        const result = await model.generateContent(prompt);
+        console.log(`[AI] Batch ${i + 1}, attempt ${attempt + 1}: calling Gemini API...`);
+        
+        const result = await Promise.race([
+          model.generateContent(prompt),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('API timeout after 30s')), 30000))
+        ]) as Awaited<ReturnType<typeof model.generateContent>>;
+        
         const text = result.response.text();
         console.log('AI Response:', text.substring(0, 500));
         
@@ -184,6 +194,7 @@ export async function extractAllRows(
     }
   }
 
+  console.log('[AI] Extraction complete, imported:', allRecords.length, 'of', rows.length);
   return {
     records: allRecords,
     total: rows.length,

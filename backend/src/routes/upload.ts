@@ -3,7 +3,7 @@ import Papa from 'papaparse';
 
 const router = Router();
 
-router.post('/', (req, res) => {
+router.post('', (req, res) => {
   const { file, filename } = req.body;
 
   if (!file) {
