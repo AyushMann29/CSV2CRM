@@ -1,7 +1,8 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import type { CRMRecord, CRMStatus, DataSource, ExtractionResult } from '../types/crm.js';
 
-const BATCH_SIZE = 50;
+// Reduced batch size to prevent token truncation and improve JSON reliability
+const BATCH_SIZE = 15; 
 const MAX_RETRIES = 3;
 
 const VALID_CRM_STATUSES: readonly string[] = [
@@ -66,7 +67,7 @@ CRM fields:
 - possession_time: expected possession time
 - description: any description
 
-Return your response as JSON: { "records": [ {...}, ... ] }
+Return your response matching this strict schema: { "records": [ {...}, ... ] }
 
 CSV Data:
 ${JSON.stringify(rows, null, 2)}`;
@@ -95,7 +96,10 @@ function postProcessRecord(raw: RawAIRecord): CRMRecord | null {
       : `Additional mobiles: ${extra}`;
   }
 
-  if (!email && !mobile) return null;
+  if (!email && !mobile) {
+    console.warn(`[AI] Dropped record due to missing identifiers (email & mobile):`, raw.name || 'Unknown Name');
+    return null;
+  }
 
   let crmStatus = (raw.crm_status || '').trim();
   if (!VALID_CRM_STATUSES.includes(crmStatus)) {
@@ -127,7 +131,7 @@ function postProcessRecord(raw: RawAIRecord): CRMRecord | null {
     crm_note: crmNote,
     data_source: (dataSource || '') as DataSource | '',
     possession_time: (raw.possession_time || '').trim(),
-    description: (raw.description || '').trim(),
+    description: (raw.description || '').trim()
   };
 }
 
@@ -141,8 +145,15 @@ export async function extractAllRows(
   if (!apiKey) {
     console.error('[AI] GEMINI_API_KEY is not set!');
   }
+  
   const genAI = new GoogleGenerativeAI(apiKey);
-  const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash-lite' });
+  // Configure model to explicitly enforce valid JSON outputs
+  const model = genAI.getGenerativeModel({ 
+    model: 'gemini-2.5-flash-lite',
+    generationConfig: {
+      responseMimeType: 'application/json',
+    }
+  });
 
   const allRecords: CRMRecord[] = [];
   const batches: Record<string, string>[][] = [];
@@ -157,28 +168,39 @@ export async function extractAllRows(
     let success = false;
 
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      let timeoutId: NodeJS.Timeout | undefined;
+      
       try {
         const prompt = buildPrompt(headers, batch);
-        console.log(`[AI] Batch ${i + 1}, attempt ${attempt + 1}: calling Gemini API...`);
+        console.log(`[AI] Batch ${i + 1}/${batches.length}, attempt ${attempt + 1}: calling Gemini API...`);
         
+        // 1. Fixed the Promise Leak via clean timeout handling
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('API timeout after 30s')), 30000);
+        });
+
         const result = await Promise.race([
           model.generateContent(prompt),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('API timeout after 30s')), 30000))
+          timeoutPromise
         ]) as Awaited<ReturnType<typeof model.generateContent>>;
         
+        // Always clear the timer once the race condition ends
+        if (timeoutId) clearTimeout(timeoutId);
+
         const text = result.response.text();
-        console.log('AI Response:', text.substring(0, 500));
         
-        // Strip markdown code block wrapper if present
-        const cleanedText = text.replace(/^```json\s*\n?/, '').replace(/\n?```\s*$/, '');
-        const parsed = JSON.parse(cleanedText);
+        // 2. Stripping logic no longer needed thanks to responseMimeType config
+        const parsed = JSON.parse(text);
         records = (parsed.records || [])
           .map((r: RawAIRecord) => postProcessRecord(r))
           .filter((r: CRMRecord | null): r is CRMRecord => r !== null);
+          
         success = true;
         break;
       } catch (error) {
+        if (timeoutId) clearTimeout(timeoutId);
         console.error(`Batch ${i + 1}, attempt ${attempt + 1} failed:`, error);
+        
         if (attempt < MAX_RETRIES - 1) {
           await sleep(backoffBaseMs * Math.pow(2, attempt));
         }
@@ -187,6 +209,8 @@ export async function extractAllRows(
 
     if (success) {
       allRecords.push(...records);
+    } else {
+      console.error(`[AI] CRITICAL: Batch ${i + 1} completely failed after ${MAX_RETRIES} attempts.`);
     }
 
     if (onProgress) {
